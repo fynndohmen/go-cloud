@@ -1,6 +1,7 @@
 package main
 
 import (
+    "archive/zip"
     "context"
     "crypto/rand"
     "database/sql"
@@ -8,10 +9,12 @@ import (
     "encoding/json"
     "io"
     "log"
+    "mime"
     "net/http"
     "os"
     "path/filepath"
     "strings"
+    "syscall"
     "time"
     "fmt"
     "sort"
@@ -519,41 +522,229 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
         return
     }
 
+    serveDownload(w, r, storageRoot)
+}
+
+// Open relative to an already-open directory, never following symbolic links.
+// O_NONBLOCK prevents opening a named pipe from blocking the server.
+func openDownloadChild(dir *os.File, name string, directoryOnly bool) (*os.File, error) {
+    flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+    if directoryOnly {
+        flags |= syscall.O_DIRECTORY
+    }
+    fd, err := syscall.Openat(int(dir.Fd()), name, flags, 0)
+    if err != nil {
+        return nil, err
+    }
+    return os.NewFile(uintptr(fd), name), nil
+}
+
+func openDownloadPath(root, rel string) (*os.File, error) {
+    // The configured root is trusted and may itself point to a mounted volume.
+    // Only the user-controlled path components below it must not follow links.
+    fd, err := syscall.Open(root, syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC, 0)
+    if err != nil {
+        return nil, err
+    }
+    dir := os.NewFile(uintptr(fd), root)
+    parts := strings.Split(rel, "/")
+    for i, part := range parts {
+        child, err := openDownloadChild(dir, part, i < len(parts)-1)
+        dir.Close()
+        if err != nil {
+            return nil, err
+        }
+        dir = child
+    }
+    return dir, nil
+}
+
+func serveDownload(w http.ResponseWriter, r *http.Request, root string) {
     p := r.URL.Query().Get("path")
     if p == "" {
         http.Error(w, "Missing path", http.StatusBadRequest)
         return
     }
 
-    clean := filepath.Clean(p)
-    rel := strings.TrimPrefix(clean, "/")
-
-    if rel == ".." ||
-        strings.HasPrefix(rel, "../") ||
-        strings.Contains(rel, "/../") {
+    // Reject traversal before cleaning, and do not expose the storage root.
+    for _, part := range strings.Split(p, "/") {
+        if part == ".." {
+            http.Error(w, "Invalid path", http.StatusBadRequest)
+            return
+        }
+    }
+    rel := strings.TrimPrefix(filepath.Clean("/"+p), "/")
+    if rel == "" || strings.ContainsRune(rel, 0) {
         http.Error(w, "Invalid path", http.StatusBadRequest)
         return
     }
 
-    fullPath := filepath.Join(storageRoot, rel)
-
-    info, err := os.Stat(fullPath)
+    file, err := openDownloadPath(root, rel)
     if err != nil {
-        if os.IsNotExist(err) {
+        if os.IsNotExist(err) || err == syscall.ENOTDIR {
             http.Error(w, "File not found", http.StatusNotFound)
-            return
+        } else if os.IsPermission(err) || err == syscall.ELOOP {
+            http.Error(w, "Path not accessible", http.StatusForbidden)
+        } else {
+            log.Println("download open error:", err)
+            http.Error(w, "Error accessing file", http.StatusInternalServerError)
         }
+        return
+    }
+    defer file.Close()
+
+    info, err := file.Stat()
+    if err != nil {
         log.Println("download Stat error:", err)
         http.Error(w, "Error accessing file", http.StatusInternalServerError)
         return
     }
 
     if info.IsDir() {
-        http.Error(w, "Cannot download a directory", http.StatusBadRequest)
+        // Keep the existing Trash UI behavior: no folder downloads from Trash.
+        if rel == "trash" || strings.HasPrefix(rel, "trash/") {
+            http.Error(w, "Cannot download a Trash directory", http.StatusForbidden)
+            return
+        }
+        serveDirectoryZip(w, r, file, info)
         return
     }
 
-    http.ServeFile(w, r, fullPath)
+    if !info.Mode().IsRegular() {
+        http.Error(w, "Unsupported file type", http.StatusBadRequest)
+        return
+    }
+
+    // Preserve inline previews, Content-Type and range requests for normal files.
+    http.ServeContent(w, r, filepath.Base(rel), info.ModTime(), file)
+}
+
+// A ZIP download does not need a temporary archive or a full file in memory.
+// Keep track of whether the HTTP response has started, so an error never
+// finalizes an incomplete archive or appends an error message to ZIP data.
+type zipResponseWriter struct {
+    http.ResponseWriter
+    started bool
+}
+
+func (w *zipResponseWriter) Write(p []byte) (int, error) {
+    w.started = true
+    return w.ResponseWriter.Write(p)
+}
+
+func serveDirectoryZip(w http.ResponseWriter, r *http.Request, dir *os.File, info os.FileInfo) {
+    name := info.Name()
+    if !safeZipName(name) {
+        http.Error(w, "Unsupported folder name for ZIP", http.StatusBadRequest)
+        return
+    }
+    w.Header().Set("Content-Type", "application/zip")
+    w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+        "filename": name + ".zip",
+    }))
+    w.Header().Set("Cache-Control", "no-store")
+    w.Header().Set("X-Content-Type-Options", "nosniff")
+
+    output := &zipResponseWriter{ResponseWriter: w}
+    archive := zip.NewWriter(output)
+    err := writeZipEntry(r.Context(), archive, dir, info, name)
+    if err == nil {
+        err = archive.Close()
+    }
+    if err != nil {
+        log.Println("folder download error:", err)
+        if output.started {
+            // net/http aborts the connection/stream instead of sending a
+            // successful but corrupt download when the response has started.
+            panic(http.ErrAbortHandler)
+        }
+        w.Header().Del("Content-Type")
+        w.Header().Del("Content-Disposition")
+        http.Error(w, "Could not create ZIP archive", http.StatusInternalServerError)
+    }
+}
+
+// Reject path separators and Windows drive/stream syntax in ZIP entry names.
+func safeZipName(name string) bool {
+    return name != "" && name != "." && name != ".." &&
+        !strings.ContainsAny(name, "/\\:\x00")
+}
+
+type downloadContextReader struct {
+    ctx    context.Context
+    reader io.Reader
+}
+
+func (r downloadContextReader) Read(p []byte) (int, error) {
+    if err := r.ctx.Err(); err != nil {
+        return 0, err
+    }
+    return r.reader.Read(p)
+}
+
+func writeZipEntry(ctx context.Context, archive *zip.Writer, file *os.File, info os.FileInfo, entry string) error {
+    if err := ctx.Err(); err != nil {
+        return err
+    }
+    if !info.IsDir() && !info.Mode().IsRegular() {
+        return fmt.Errorf("unsupported file type: %q", entry)
+    }
+
+    header, err := zip.FileInfoHeader(info)
+    if err != nil {
+        return err
+    }
+    header.Name = entry
+    header.SetMode(info.Mode().Type() | info.Mode().Perm())
+    if !info.IsDir() {
+        header.Method = zip.Deflate
+        writer, err := archive.CreateHeader(header)
+        if err != nil {
+            return err
+        }
+        _, err = io.Copy(writer, downloadContextReader{ctx: ctx, reader: file})
+        return err
+    }
+
+    // Explicit directory entries also preserve completely empty folders.
+    header.Name += "/"
+    header.Method = zip.Store
+    if _, err := archive.CreateHeader(header); err != nil {
+        return err
+    }
+
+    for {
+        if err := ctx.Err(); err != nil {
+            return err
+        }
+        names, readErr := file.Readdirnames(128)
+        for _, name := range names {
+            if !safeZipName(name) {
+                return fmt.Errorf("unsupported ZIP entry name: %q", name)
+            }
+            // Anchor each open to its parent descriptor, including recursion:
+            // a renamed directory or replaced symlink cannot escape via a
+            // string-based lookup from the storage root.
+            child, err := openDownloadChild(file, name, false)
+            if err != nil {
+                return err
+            }
+            childInfo, err := child.Stat()
+            if err == nil {
+                err = writeZipEntry(ctx, archive, child, childInfo, entry+"/"+name)
+            }
+            child.Close()
+            if err != nil {
+                return err
+            }
+        }
+        if readErr == io.EOF {
+            return nil
+        }
+        if readErr != nil {
+            return readErr
+        }
+    }
 }
 
 func uploadHandler(w http.ResponseWriter, r *http.Request) {
