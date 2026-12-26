@@ -929,7 +929,10 @@ function openContextMenu(file, clientX, clientY) {
     const btnRestore = menu.querySelector('[data-action="restore"]');
     const btnDeleteForever = menu.querySelector('[data-action="delete-forever"]');
 
-    if (btnDownload) btnDownload.classList.toggle("hidden", inTrash);
+    if (btnDownload) {
+        btnDownload.textContent = file.type === "dir" ? "Download as ZIP" : "Download";
+        btnDownload.classList.toggle("hidden", inTrash);
+    }
     if (btnRename) btnRename.classList.toggle("hidden", inTrash);
     if (btnMove) btnMove.classList.toggle("hidden", inTrash);
     if (btnTrash) btnTrash.classList.toggle("hidden", inTrash);
